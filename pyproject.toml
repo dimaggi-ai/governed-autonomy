@@ -18,9 +18,11 @@ Homepage = "https://github.com/dimaggi-ai/governed-autonomy"
 
 [project.scripts]
 promotion-gate = "gate.validate_promotion:cli"
+dimaggi-orchestrator = "orchestrator.cli:main"
 
 [tool.setuptools]
-packages = ["gate"]
+packages = ["gate", "orchestrator"]
 
 [tool.setuptools.package-data]
 gate = ["records/*.yaml"]
+orchestrator = ["config/*.json"]
