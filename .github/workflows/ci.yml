@@ -26,3 +26,7 @@ jobs:
         run: |
           cd exhibit && python3 validate_ladder.py
           cd ../gate && python3 synthetic_gate_check.py
+      - name: DIMAGGI Overarching Orchestrator tests and deterministic demo
+        run: |
+          python3 -m unittest discover -s orchestrator/tests -v
+          python3 -m orchestrator.cli demo > /dev/null

@@ -1,0 +1,164 @@
+{
+  "schema_version": "dimaggi-portfolio/v1",
+  "as_of": "2026-12-22",
+  "evidence_class": "EXTERNAL",
+  "note": "Public DIMAGGI AI infrastructure portfolio catalog. Private repositories and local workspace paths are loaded only via a local overlay file outside public Git.",
+  "core_product_focus": "vertically-integrated-ai-infrastructure-on-coherent-clusters",
+  "harnesses": [
+    {
+      "id": "antigravity-neon",
+      "display_name": "Antigravity Neon",
+      "cli_binary": "agy",
+      "branch_prefix": "neon/",
+      "pr_implementer_tag": "antigravity-neon",
+      "capabilities": ["build", "orchestrate", "subagents", "workflows", "cross_review", "docker_ci"]
+    },
+    {
+      "id": "claude-code",
+      "display_name": "Claude Code",
+      "cli_binary": "claude",
+      "branch_prefix": "claude/",
+      "pr_implementer_tag": "claude-code",
+      "capabilities": ["build", "cross_review", "scorecard", "architecture", "research", "security"]
+    },
+    {
+      "id": "codex-astra",
+      "display_name": "Codex (Astra)",
+      "cli_binary": "codex",
+      "branch_prefix": "codex/",
+      "pr_implementer_tag": "codex (astra)",
+      "capabilities": ["build", "cross_review", "coordinator", "qa", "verification", "economics"]
+    }
+  ],
+  "repositories": [
+    {
+      "name": "coherent-cluster-stack",
+      "visibility": "public",
+      "layer": "integration-hub",
+      "core_infra": true,
+      "keywords": ["stack", "coherent-cluster-stack", "digital twin", "scorecard", "docker", "m1", "m2", "m3", "m4", "m5", "m6", "end-to-end"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure", "dimaggi-assurance"]
+    },
+    {
+      "name": "ledgerline",
+      "visibility": "public",
+      "layer": "demand-capacity-finance",
+      "core_infra": true,
+      "keywords": ["ledgerline", "demand", "forecast", "invoice", "billing", "commitment", "allocation", "shortfall", "capacity"],
+      "default_roles": ["dimaggi-builder", "dimaggi-economics", "dimaggi-assurance"]
+    },
+    {
+      "name": "usable-compute",
+      "visibility": "public",
+      "layer": "fabric-qualification",
+      "core_infra": true,
+      "keywords": ["usable-compute", "fabric-qualification", "fabric", "goodput", "coherent", "contract v1", "vertical-stack"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure", "dimaggi-assurance"]
+    },
+    {
+      "name": "scheduler-vs-more-gpus",
+      "visibility": "public",
+      "layer": "placement-dispatch",
+      "core_infra": true,
+      "keywords": ["scheduler", "dispatch", "router", "placement", "kueue", "slurm", "philly", "stranding", "kv-cache"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure", "dimaggi-assurance"]
+    },
+    {
+      "name": "network-vs-more-gpus",
+      "visibility": "public",
+      "layer": "network-fabric",
+      "core_infra": true,
+      "keywords": ["network", "infiniband", "roce", "oversubscription", "bandwidth", "rail", "collective", "congestion"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure", "dimaggi-assurance"]
+    },
+    {
+      "name": "reliability-economics",
+      "visibility": "public",
+      "layer": "reliability-reserve",
+      "core_infra": true,
+      "keywords": ["reliability", "reserve", "hot-swap", "hotswap", "failover", "mtbf", "checkpoint", "recovery"],
+      "default_roles": ["dimaggi-builder", "dimaggi-economics", "dimaggi-assurance"]
+    },
+    {
+      "name": "ai-cluster-chaos-fidelity",
+      "visibility": "public",
+      "layer": "chaos-verification",
+      "core_infra": true,
+      "keywords": ["chaos", "fault injection", "fidelity", "resilience"],
+      "default_roles": ["dimaggi-si-labs", "dimaggi-assurance"]
+    },
+    {
+      "name": "slice-packer-torus",
+      "visibility": "public",
+      "layer": "topology-packing",
+      "core_infra": true,
+      "keywords": ["torus", "slice", "tpu", "packing", "fragmentation"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "span-contract",
+      "visibility": "public",
+      "layer": "span-scheduling",
+      "core_infra": true,
+      "keywords": ["span", "contract", "scheduling", "gang"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "optical-circuit-intent",
+      "visibility": "public",
+      "layer": "optical-switching",
+      "core_infra": true,
+      "keywords": ["optical", "ocs", "circuit", "photonics"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "compute-power-placement",
+      "visibility": "public",
+      "layer": "power-placement",
+      "core_infra": true,
+      "keywords": ["power", "mw", "grid", "site placement", "energy"],
+      "default_roles": ["dimaggi-builder", "dimaggi-economics", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "cooling-pue-ladder",
+      "visibility": "public",
+      "layer": "thermal-cooling",
+      "core_infra": true,
+      "keywords": ["cooling", "pue", "liquid", "thermal", "rack density"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "airan-neocloud-resiliency",
+      "visibility": "public",
+      "layer": "airan-neocloud",
+      "core_infra": true,
+      "keywords": ["airan", "ai-ran", "neocloud", "resiliency"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "edge-continuum-placement",
+      "visibility": "public",
+      "layer": "edge-placement",
+      "core_infra": true,
+      "keywords": ["edge", "continuum", "latency placement"],
+      "default_roles": ["dimaggi-builder", "dimaggi-infrastructure"]
+    },
+    {
+      "name": "governed-autonomy",
+      "visibility": "public",
+      "layer": "agent-orchestration-governance",
+      "core_infra": true,
+      "keywords": ["orchestrator", "agent", "governed-autonomy", "coordinator", "autonomy", "promotion gate", "manage agents"],
+      "default_roles": ["dimaggi-coordinator", "dimaggi-builder", "dimaggi-security"]
+    },
+    {
+      "name": "tool-guard-core",
+      "visibility": "public",
+      "layer": "safety-control-boundary",
+      "core_infra": false,
+      "explicit_only": true,
+      "keywords": ["tool-guard-core", "tool guard", "toolguard"],
+      "default_roles": ["dimaggi-security", "dimaggi-assurance"]
+    }
+  ]
+}
