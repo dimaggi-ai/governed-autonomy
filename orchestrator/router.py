@@ -160,7 +160,13 @@ class OrchestratorRouter:
             if explicit_hit:
                 score += 10
             for kw in repo.keywords:
-                if kw and kw in low:
+                if not kw:
+                    continue
+                if len(kw) <= 5 and re.fullmatch(r"[a-z0-9]+", kw):
+                    matched = re.search(rf"\b{re.escape(kw)}\b", low) is not None
+                else:
+                    matched = kw in low
+                if matched:
                     score += 3 if len(kw) >= 6 else 1
             if score > 0:
                 if repo.core_infra:

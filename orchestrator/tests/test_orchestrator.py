@@ -109,6 +109,10 @@ class TestDimaggiOrchestrator(unittest.TestCase):
         plan_explicit = router.plan("Audit tool-guard-core boundary latency")
         self.assertIn("tool-guard-core", plan_explicit.matched_repositories)
 
+        # Short keyword "edge" must not false-match substring inside "ledgerline"
+        plan_ll = router.plan("Audit ledgerline billing economics")
+        self.assertEqual(plan_ll.matched_repositories, ("ledgerline",))
+
     def test_one_writer_per_scope_lock_and_cross_tool_reviewer_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ledger = ScopeLockLedger(pathlib.Path(tmp) / "locks.json")
