@@ -1,51 +1,37 @@
-# DIMAGGI Overarching Orchestrator (`orchestrator/`)
+# DIMAGGI Overarching Multi-Agent Orchestrator (`orchestrator/` — v2 Control Plane)
 
-## What It Is
+**What it is:** The single-point-of-contact authoritative control plane, policy firewall, task lifecycle controller, and multi-harness dispatcher for DIMAGGI AI's vertically integrated infrastructure portfolio.
 
-**DIMAGGI Overarching Orchestrator** is a deterministic, Tool-Guarded multi-agent control plane inside `dimaggi-ai/governed-autonomy`. It lets the user talk to **one managing agent** that discovers all current and future specialist agents across the portfolio, classifies autonomy tiers (`T0`–`T3`), enforces one-writer-per-scope locks and cross-tool review, protects public-vs-private confidentiality boundaries, dispatches work across heterogeneous harnesses (`antigravity-neon`, `claude-code`, `codex-astra`, or any future CLI harness), and records a SHA-256 hash-chained audit trail.
+**Who uses it:** The project owner (single chat entry point), engineering reviewers (`dimaggi-cto` agent and independent verifiers), and all current & future DIMAGGI agents (`antigravity-neon`, `claude-code`, `codex-astra`, plus any dynamically discovered future harness or role).
 
-## Who Uses It
-
-- **Project Owners & Technical Leads** who want a single conversational entry point that dispatches specialist agents without manual tab switching or cross-agent write collisions.
-- **Platform & AI Infrastructure Engineers** extending the DIMAGGI agent ecosystem with new specialist roles, skills, repositories, or execution harnesses without rewriting orchestrator code.
-
-## Run in 60 Seconds
+## Run in 60 seconds (clean clone, stdlib-only Python 3.11+)
 
 ```bash
-git clone https://github.com/dimaggi-ai/governed-autonomy.git
-cd governed-autonomy
-python3 -m unittest discover -s orchestrator/tests -v
 python3 -m orchestrator.cli demo
 python3 -m orchestrator.cli status
-python3 -m orchestrator.cli route "Add fabric qualification regression tests for coherent-cluster-stack"
+python3 -m orchestrator.cli doctor           # add --live to probe auth & model catalogs
+python3 -m orchestrator.cli agents
+python3 -m orchestrator.cli route "Build fabric qualification regression tests for coherent-cluster-stack"
+python3 -m orchestrator.cli dispatch "Analyze network-vs-more-gpus oversubscription"   # dry-run default
+python3 -m unittest discover -s orchestrator/tests -p 'test_*.py' -v
 ```
 
-### MCP Server (JSON-RPC 2.0 stdio)
-```bash
-python3 -m orchestrator.mcp_server
-```
-Exposes typed tools: `orchestrate_request`, `list_agents`, `portfolio_status`, `check_scope_conflict`, and `verify_audit_chain`.
+## Architecture (v2 Authoritative Control Plane)
 
-## Architecture & Extensibility
+1. **Zero-Cap Dynamic Least-Privilege Discovery (`orchestrator/registry.py`):** Auto-discovers current and future roles from `roles.json`, `.claude/agents/*.md`, `.codex/agents/*.toml`, `.agents/skills/*/SKILL.md`, and optional local overlays (`DIMAGGI_PORTFOLIO_OVERLAY`). Unknown files default fail-closed to `read_only`; read-only roles are never escalated to writers.
+2. **Fail-Closed Tool Guard Policy Firewall (`orchestrator/policy_gate.py`):**
+   - **T0/T1:** Autonomous read/research and draft-PR work on existing repos.
+   - **T2:** Requires a pinned-SHA cross-tool review receipt from a distinct harness; otherwise emits `escalate_t2`.
+   - **T3:** Always refuses autonomous execution (`merge`, `release`, `publish`, `deploy`, `spend`, `credentials`, `licence_change`, `new_repository`, `visibility_change`, `acceptance_metadata`, `security_policy`, `push_main`, `delete_repository`, `permission_prompt_approval`) and emits a structured `HumanDecisionCard`.
+   - **Separation of Duties & Scope Locks:** Coordinator never writes product source; atomic `ScopeLockLedger` enforces one writer per overlapping path with TTL expiry and owner-verified release.
+   - **Confidentiality Firewall:** Scans all public packet fields (`task`, `branch`, `owned_paths`, `done_criteria`, `rollback_plan`) and blocks private names fail-closed.
+   - **Tamper-Evident Audit:** SHA-256 hash chain over every decision, lifecycle transition, and dispatch event.
+3. **Authoritative Task Control Plane & Reconciliation (`orchestrator/control_plane.py`):** Persistent lifecycle state machine (`pause`, `resume`, `cancel`, `reassign`, `send_handoff`, `ack_handoff`) plus offline current-state projection detecting `head_moved`, `same_tool_review`, `duplicate_writer`, `unacked_handoff`, and `authority_claim_ignored`.
+4. **Mode-Sandboxed Multi-Harness Execution (`orchestrator/dispatchers.py`):** Real CLI adapters (`agy -p --mode plan|accept-edits --sandbox`, `claude -p --permission-mode plan --tools Read,Glob,Grep`, `codex exec --sandbox read-only|workspace-write -`) with stdout+stderr auth/model-catalog error detection, circuit breaker, structured `AccessAlert`, `HarnessHealthProbe` (`doctor`), and replay-queue draining (`replay`).
+5. **MCP Server (`orchestrator/mcp_server.py`):** JSON-RPC 2.0 stdio server exposing 9 typed tools (`orchestrate_request`, `list_agents`, `portfolio_status`, `harness_doctor`, `control_task`, `reconcile_state`, `check_scope_conflict`, `replay_queue`, `verify_audit_chain`).
 
-1. **Dynamic Discovery (`orchestrator/registry.py`)**: Zero fixed agent cap. Automatically loads built-in DIMAGGI roles, `roles.json` manifests, `.claude/agents/*.md`, `.codex/agents/*.toml`, `.agents/skills/*/SKILL.md`, and optional local overlays (`DIMAGGI_PORTFOLIO_OVERLAY`). Adding a future agent requires zero orchestrator code changes.
-2. **Policy Firewall (`orchestrator/policy_gate.py`)**:
-   - `T0` (read/research) & `T1` (local edits, tests, draft PR): autonomous.
-   - `T2` (mark PR ready, scope changes): requires cross-tool review.
-   - `T3` (merge, release, publish, deploy, spend, credentials, licence change, new repository, acceptance metadata, security policy): refused fail-closed with a structured `HumanDecisionCard`.
-   - Enforces one-writer-per-scope locks, cross-tool reviewer distinctness, core-infrastructure-first routing, public/private confidentiality hygiene, and SHA-256 audit chain integrity.
-3. **Resilient Multi-Harness Dispatch (`orchestrator/dispatchers.py`)**:
-   - Defaults to deterministic `DryRunDispatcher` (zero spend).
-   - `--execute` invokes installed CLIs via stdin (never shell interpolation) with bounded retries, wall-clock timeouts, output caps, and a **circuit breaker + replay queue** that emits an `AccessAlert` on host-bridge/auth drops without altering credentials.
+## Evidence Labels & Limits
 
-## Evidence Labels
-
-- **`EXTERNAL`**: Public repository catalog (`orchestrator/config/public_portfolio.json`, dated `2026-12-22`).
-- **`SIMULATED`**: Dry-run plans, routing demos, and unit-test fixtures using fake/stub runners.
-- **`EMULATED-MEASURED`**: Subprocess harness runs executed locally on POSIX hosts with `--execute`.
-
-## Limits
-
-- Does **not** merge PRs, push to `main`, release tags, publish packages, spend funds, change licences, or approve its own work.
-- Does **not** store private repository names, credentials, or local workspace paths in this public repository; those load only from a local-only overlay outside Git.
-- Cooperative scope locks and post-run checks assume an honest host and complement—never replace—GitHub branch protection and Tool Guard.
+- All offline routing, reconciliation, and demo outputs are labelled `SIMULATED`; live host binary/CLI health checks and live dispatch runs are labelled `EMULATED-MEASURED`.
+- No claim of production qualification or native OS-level isolation beyond the invoked harness sandboxes is implied.
+- Technical acceptance stays with `dimaggi-cto` agent and independent verifiers; policy, spend, and publishing decisions stay with the project owner.

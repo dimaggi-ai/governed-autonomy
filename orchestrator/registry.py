@@ -3,6 +3,11 @@
 Zero closed roster cap: any future role added to `roles.json`, `.claude/agents/*.md`,
 `.codex/agents/*.toml`, `.agents/skills/*/SKILL.md`, or a local portfolio overlay is
 automatically discovered, validated, and made routable without code changes.
+
+Security invariant (Q5 fix): least-privilege mode inference. Discovering a `.claude/agents/*.md`
+or `.codex/agents/*.toml` file NEVER escalates a `read_only` role to `scoped_writer` unless its
+explicitly declared tool list or manifest grants write tools (`Write`, `Edit`, `Bash`).
+Unknown future agent files default fail-closed to `read_only`.
 """
 
 from __future__ import annotations
@@ -12,10 +17,13 @@ import os
 import pathlib
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PUBLIC_PORTFOLIO_PATH = pathlib.Path(__file__).resolve().parent / "config" / "public_portfolio.json"
+
+_VALID_MODES = frozenset({"read_only", "scoped_writer", "offline_writer", "skill"})
+_WRITE_TOOL_MARKERS = frozenset({"write", "edit", "bash", "multiedit", "notebookedit"})
 
 _DEFAULT_ROLE_CATALOG: Tuple[Dict[str, Any], ...] = (
     {
@@ -29,7 +37,7 @@ _DEFAULT_ROLE_CATALOG: Tuple[Dict[str, Any], ...] = (
         "name": "dimaggi-builder",
         "mode": "scoped_writer",
         "description": "Implements one assigned task with tests, pushes branch, opens draft PR.",
-        "keywords": ["build", "implement", "fix", "code", "pr", "feature", "refactor", "test", "paper"],
+        "keywords": ["build", "implement", "fix", "code", "feature", "refactor", "test", "paper"],
         "source": "builtin-default",
     },
     {
@@ -120,6 +128,8 @@ class HarnessDescriptor:
     capabilities: Tuple[str, ...]
     resolved_binary: Optional[str] = None
     available: bool = False
+    model: Optional[str] = None
+    command_template: Optional[Tuple[str, ...]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -131,6 +141,7 @@ class HarnessDescriptor:
             "capabilities": list(self.capabilities),
             "resolved_binary": self.resolved_binary,
             "available": self.available,
+            "model": self.model,
         }
 
 
@@ -163,8 +174,28 @@ class RepoDescriptor:
 
 
 def _extract_frontmatter_field(text: str, key: str) -> Optional[str]:
-    match = re.search(rf"^{re.escape(key)}\s*:\s*['\"]?(.+?)['\"]?\s*$", text, re.MULTILINE)
+    match = re.search(rf"^{re.escape(key)}\s*[:=]\s*['\"]?(.+?)['\"]?\s*$", text, re.MULTILINE)
     return match.group(1).strip() if match else None
+
+
+def _infer_mode_from_agent_file(text: str, default_mode: str = "read_only") -> str:
+    """Infer least-privilege mode from agent definition without escalating read-only roles."""
+    explicit_mode = _extract_frontmatter_field(text, "mode")
+    if explicit_mode and explicit_mode.strip() in _VALID_MODES:
+        return explicit_mode.strip()
+
+    # Parse frontmatter `tools: Read, Glob, Grep, Write, Edit, Bash` first
+    tools_raw = _extract_frontmatter_field(text, "tools")
+    if tools_raw is not None:
+        tools = {t.strip().lower() for t in re.split(r"[,\s]+", tools_raw) if t.strip()}
+        if not (tools & _WRITE_TOOL_MARKERS):
+            return "read_only"
+        if default_mode == "offline_writer" and "bash" not in tools:
+            return "offline_writer"
+        return "scoped_writer"
+
+    # For TOML/other files without a `tools` frontmatter field, preserve known default or fail closed to read_only
+    return default_mode if default_mode in _VALID_MODES else "read_only"
 
 
 def _tokenize_keywords(name: str, description: str) -> Tuple[str, ...]:
@@ -233,7 +264,7 @@ class PortfolioRegistry:
         if self.overlay_path is not None and self.overlay_path.is_file():
             overlay = json.loads(self.overlay_path.read_text(encoding="utf-8"))
 
-        # 1. Harnesses (public defaults + overlay additions/binary overrides)
+        # 1. Harnesses (public defaults + overlay additions/binary/model overrides)
         harness_map: Dict[str, Dict[str, Any]] = {h["id"]: dict(h) for h in pub.get("harnesses", [])}
         for h in overlay.get("harnesses", []):
             hid = h["id"]
@@ -245,6 +276,7 @@ class PortfolioRegistry:
         self.harnesses = {}
         for hid, h in harness_map.items():
             resolved = _resolve_binary(str(h.get("cli_binary", "")), self._extra_bin_paths)
+            tpl = h.get("command_template")
             self.harnesses[hid] = HarnessDescriptor(
                 id=hid,
                 display_name=str(h.get("display_name", hid)),
@@ -254,6 +286,8 @@ class PortfolioRegistry:
                 capabilities=tuple(h.get("capabilities", ())),
                 resolved_binary=resolved,
                 available=resolved is not None,
+                model=str(h["model"]) if h.get("model") else None,
+                command_template=tuple(str(x) for x in tpl) if isinstance(tpl, list) else None,
             )
 
         # 2. Repositories (public catalog + private/local overlay)
@@ -286,6 +320,7 @@ class PortfolioRegistry:
 
         # 3. Dynamic Agent Discovery (builtin defaults + roles.json + .claude/.codex/.agents + overlay)
         merged: Dict[str, Dict[str, Any]] = {}
+        builtin_modes = {d["name"]: d["mode"] for d in _DEFAULT_ROLE_CATALOG}
 
         def _merge_agent(
             name: str,
@@ -295,12 +330,15 @@ class PortfolioRegistry:
             keywords: Sequence[str] = (),
             harness: Optional[str] = None,
             path: Optional[str] = None,
+            authoritative_mode: bool = False,
         ) -> None:
+            safe_mode = mode if mode in _VALID_MODES else "read_only"
             entry = merged.setdefault(
                 name,
                 {
                     "name": name,
-                    "mode": mode,
+                    "mode": safe_mode,
+                    "mode_locked": authoritative_mode,
                     "description": description,
                     "sources": [],
                     "keywords": [],
@@ -310,8 +348,13 @@ class PortfolioRegistry:
             )
             if description and (not entry["description"] or source != "builtin-default"):
                 entry["description"] = description
-            if mode and source != "builtin-default":
-                entry["mode"] = mode
+            if authoritative_mode:
+                entry["mode"] = safe_mode
+                entry["mode_locked"] = True
+            elif not entry["mode_locked"] and source != "builtin-default":
+                # Never silently escalate an existing read_only role to scoped_writer
+                if entry["mode"] != "read_only" or safe_mode == "read_only":
+                    entry["mode"] = safe_mode
             if source not in entry["sources"]:
                 entry["sources"].append(source)
             if harness and harness not in entry["harnesses"]:
@@ -332,7 +375,7 @@ class PortfolioRegistry:
                 keywords=d["keywords"],
             )
 
-        # Discover from explicit roles.json manifests (including future roles!)
+        # Discover from explicit roles.json manifests (authoritative mode source!)
         manifest_paths = list(self._roles_manifest_paths)
         if self.workspace_root is not None:
             default_manifest = (
@@ -365,6 +408,7 @@ class PortfolioRegistry:
                     source=f"roles.json:{mp.name}",
                     keywords=role.get("keywords", ()),
                     path=str(mp),
+                    authoritative_mode=True,
                 )
 
         # Discover from workspace .claude/agents/*.md, .codex/agents/*.toml, .agents/skills/*/SKILL.md
@@ -375,7 +419,8 @@ class PortfolioRegistry:
                     text = p.read_text(encoding="utf-8", errors="replace")
                     name = _extract_frontmatter_field(text, "name") or p.stem
                     desc = _extract_frontmatter_field(text, "description") or f"Claude agent role {name}"
-                    _merge_agent(name, "scoped_writer", desc, "claude-agents", harness="claude-code", path=str(p))
+                    inferred = _infer_mode_from_agent_file(text, default_mode=builtin_modes.get(name, "read_only"))
+                    _merge_agent(name, inferred, desc, "claude-agents", harness="claude-code", path=str(p))
 
             codex_dir = self.workspace_root / ".codex" / "agents"
             if codex_dir.is_dir():
@@ -383,7 +428,8 @@ class PortfolioRegistry:
                     text = p.read_text(encoding="utf-8", errors="replace")
                     name = _extract_frontmatter_field(text, "name") or p.stem
                     desc = _extract_frontmatter_field(text, "description") or f"Codex agent role {name}"
-                    _merge_agent(name, "scoped_writer", desc, "codex-agents", harness="codex-astra", path=str(p))
+                    inferred = _infer_mode_from_agent_file(text, default_mode=builtin_modes.get(name, "read_only"))
+                    _merge_agent(name, inferred, desc, "codex-agents", harness="codex-astra", path=str(p))
 
             skills_dir = self.workspace_root / ".agents" / "skills"
             if skills_dir.is_dir():
@@ -405,6 +451,7 @@ class PortfolioRegistry:
                     keywords=custom.get("keywords", ()),
                     harness=custom.get("harness"),
                     path=custom.get("path"),
+                    authoritative_mode=bool(custom.get("mode")),
                 )
 
         self.agents = {

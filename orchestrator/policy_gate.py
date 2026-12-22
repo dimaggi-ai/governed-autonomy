@@ -2,13 +2,19 @@
 
 Enforces DIMAGGI governance boundaries deterministically in code:
 - T0 (read/research) & T1 (local edits, tests, draft PR on existing dimaggi-ai repo): autonomous.
-- T2 (mark PR ready, scope/risk change, disputed reassignment): requires cross-tool review.
-- T3 (merge, release, publish, spend, credentials, licence, new repo, acceptance metadata,
-  security/Tool Guard policy): ALWAYS refused for autonomous execution and escalated with a
+- T2 (mark PR ready, scope/risk change, disputed reassignment): requires a pinned-SHA
+  cross-tool review receipt from `reviewer_harness != implementer_harness`; otherwise
+  returns `escalate_t2` (fail closed).
+- T3 (merge, release, publish, deploy, spend, credentials, licence, new repo, visibility
+  change, acceptance metadata, security/Tool Guard policy, push to main, delete repo,
+  permission-prompt approval): ALWAYS refused for autonomous execution and escalated with a
   structured HumanDecisionCard.
-- One-writer-per-scope lock ledger: refuses overlapping writes on the same repository & path.
+- One-writer-per-scope lock ledger: atomic persistence, optional TTL expiry, owner-verified
+  release, and nested path conflict refusal.
 - Cross-tool assurance: reviewer harness must differ from implementer harness.
-- Public-vs-private confidentiality firewall: refuses private repository names in public briefs.
+- Separation of duties: coordinator cannot write product source in a scope it assigns.
+- Public-vs-private confidentiality firewall: scans ALL public packet fields (`task`, `branch`,
+  `owned_paths`, `done_criteria`, `rollback_plan`) and refuses any private-name hit.
 """
 
 from __future__ import annotations
@@ -18,7 +24,9 @@ import enum
 import hashlib
 import json
 import math
+import os
 import pathlib
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -39,15 +47,18 @@ T3_FORBIDDEN_ACTIONS = frozenset({
     "credentials",
     "licence_change",
     "new_repository",
+    "visibility_change",
     "acceptance_metadata",
     "security_policy",
     "push_main",
+    "delete_repository",
+    "permission_prompt_approval",
 })
 
 
 @dataclass(frozen=True)
 class HumanDecisionCard:
-    """Bundled escalation record emitted whenever a T3 or blocked action requires a human owner."""
+    """Bundled escalation record emitted whenever a T2/T3 or blocked action requires a human owner."""
 
     card_id: str
     tier: str
@@ -71,6 +82,21 @@ class HumanDecisionCard:
         }
 
 
+def _atomic_write_json(path: pathlib.Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, sort_keys=True))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
 def _paths_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> bool:
     """Conservative overlap check (case-folded) so two writers never collide on nested paths."""
     norm_a = [p.strip("/").lower() for p in paths_a if p.strip()]
@@ -87,7 +113,7 @@ def _paths_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> bool:
 
 
 class ScopeLockLedger:
-    """Cooperative one-writer-per-scope lock ledger (persisted optionally as JSON)."""
+    """Cooperative one-writer-per-scope lock ledger with atomic persistence, TTL, and owner checks."""
 
     def __init__(self, ledger_path: Optional[pathlib.Path] = None) -> None:
         self._ledger_path = pathlib.Path(ledger_path) if ledger_path else None
@@ -97,13 +123,33 @@ class ScopeLockLedger:
 
     def _save(self) -> None:
         if self._ledger_path:
-            self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            self._ledger_path.write_text(json.dumps(self._locks, indent=2, sort_keys=True), encoding="utf-8")
+            _atomic_write_json(self._ledger_path, self._locks)
 
-    def check_conflict(self, repository: str, owned_paths: Sequence[str], owner_id: str) -> Optional[Dict[str, Any]]:
-        """Return conflicting lock record if another writer holds an overlapping scope on `repository`."""
+    def _is_expired(self, rec: Dict[str, Any], now: Optional[datetime.datetime] = None) -> bool:
+        exp = rec.get("expires_at")
+        if not exp:
+            return False
+        now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+        try:
+            exp_dt = datetime.datetime.fromisoformat(str(exp))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+            return now_dt >= exp_dt
+        except ValueError:
+            return False
+
+    def check_conflict(
+        self,
+        repository: str,
+        owned_paths: Sequence[str],
+        owner_id: str,
+        now: Optional[datetime.datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return conflicting active lock if another writer holds an overlapping scope on `repository`."""
         for lock_id, rec in self._locks.items():
             if rec.get("status") != "active":
+                continue
+            if self._is_expired(rec, now=now):
                 continue
             if rec.get("repository") != repository:
                 continue
@@ -120,31 +166,47 @@ class ScopeLockLedger:
         owned_paths: Sequence[str],
         owner_id: str,
         branch: str,
+        ttl_seconds: Optional[int] = 3600,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         conflict = self.check_conflict(repository, owned_paths, owner_id)
         if conflict is not None:
             return (False, conflict)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        expires_at = (
+            (now_dt + datetime.timedelta(seconds=int(ttl_seconds))).isoformat()
+            if ttl_seconds is not None and ttl_seconds > 0
+            else None
+        )
         self._locks[lock_id] = {
             "repository": repository,
             "owned_paths": list(owned_paths),
             "owner_id": owner_id,
             "branch": branch,
             "status": "active",
-            "acquired_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "acquired_at": now_dt.isoformat(),
+            "expires_at": expires_at,
         }
         self._save()
         return (True, None)
 
-    def release(self, lock_id: str) -> bool:
-        if lock_id not in self._locks:
+    def release(self, lock_id: str, owner_id: Optional[str] = None) -> bool:
+        """Release a lock. When `owner_id` is supplied, refuses release by non-owners."""
+        rec = self._locks.get(lock_id)
+        if rec is None:
             return False
-        self._locks[lock_id]["status"] = "released"
-        self._locks[lock_id]["released_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if owner_id is not None and rec.get("owner_id") != owner_id:
+            return False
+        rec["status"] = "released"
+        rec["released_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self._save()
         return True
 
-    def active_locks(self) -> List[Dict[str, Any]]:
-        return [{"lock_id": k, **v} for k, v in self._locks.items() if v.get("status") == "active"]
+    def active_locks(self, now: Optional[datetime.datetime] = None) -> List[Dict[str, Any]]:
+        return [
+            {"lock_id": k, **v}
+            for k, v in self._locks.items()
+            if v.get("status") == "active" and not self._is_expired(v, now=now)
+        ]
 
 
 class OrchestratorPolicyGate:
@@ -197,6 +259,22 @@ class OrchestratorPolicyGate:
         all_names = self._private_names | {n.strip().lower() for n in extra_private_names if n and n.strip()}
         return sum(1 for n in all_names if n in low)
 
+    def _validate_t2_review_receipt(self, packet: Dict[str, Any]) -> Tuple[bool, str]:
+        receipt = packet.get("cross_review_receipt")
+        if not isinstance(receipt, dict):
+            return (False, "t2_requires_pinned_cross_review_receipt")
+        rev_harness = str(receipt.get("reviewer_harness", "")).strip()
+        impl_harness = str(packet.get("implementer_harness", "")).strip()
+        sha = str(receipt.get("reviewed_sha", "")).strip()
+        verdict = str(receipt.get("verdict", "")).strip().lower()
+        if not rev_harness or rev_harness == impl_harness:
+            return (False, "t2_receipt_must_be_from_distinct_cross_tool_reviewer")
+        if len(sha) < 7 or not all(c in "0123456789abcdef" for c in sha.lower()):
+            return (False, "t2_receipt_missing_valid_pinned_sha")
+        if verdict not in ("agree", "clean", "no_blockers"):
+            return (False, f"t2_receipt_unapproved_verdict:{verdict!r}")
+        return (True, "ok")
+
     def validate_packet(
         self,
         packet: Dict[str, Any],
@@ -209,7 +287,7 @@ class OrchestratorPolicyGate:
         """Validate a work packet fail-closed.
 
         Returns `(decision, reason, human_card, audit_record)` where decision is one of:
-        `allow` | `deny` | `escalate_t3` | `duplicate_idempotent`.
+        `allow` | `deny` | `escalate_t2` | `escalate_t3` | `duplicate_idempotent`.
         """
         packet_id = str(packet.get("packet_id", "unknown"))
         idem_key = str(packet.get("idempotency_key", ""))
@@ -229,7 +307,11 @@ class OrchestratorPolicyGate:
         tier = str(packet.get("autonomy_tier", "T1"))
         action = str(packet.get("action", "implement"))
         if tier == AutonomyTier.T3.value or action in T3_FORBIDDEN_ACTIONS:
-            owner = "dimaggi-cto" if action in ("merge", "acceptance_metadata", "security_policy") else "project-owner"
+            owner = (
+                "dimaggi-cto"
+                if action in ("merge", "acceptance_metadata", "security_policy")
+                else "project-owner"
+            )
             card = HumanDecisionCard(
                 card_id=f"t3-{packet_id}",
                 tier="T3",
@@ -257,7 +339,16 @@ class OrchestratorPolicyGate:
             rec = self._append_audit("deny", {"packet_id": packet_id, "reason": reason})
             return ("deny", reason, None, rec)
 
-        # 5. Cross-tool assurance rule: implementer and cross-reviewer harnesses MUST differ for write tasks
+        # 5. Separation of duties: coordinator role never writes product source in assigned scope
+        role = str(packet.get("role", ""))
+        if role == "dimaggi-coordinator" and packet.get("mode") == "scoped_writer":
+            owned = [str(p).lower() for p in packet.get("owned_paths", ())]
+            if any(p.startswith(("src/", "orchestrator/", "vertical-stack/", "fabric/")) for p in owned):
+                reason = f"coordinator_cannot_write_product_source:{owned!r}"
+                rec = self._append_audit("deny", {"packet_id": packet_id, "reason": reason})
+                return ("deny", reason, None, rec)
+
+        # 6. Cross-tool assurance rule: implementer and cross-reviewer harnesses MUST differ for write tasks
         impl = str(packet.get("implementer_harness", ""))
         rev = str(packet.get("reviewer_harness", ""))
         if packet.get("mode") == "scoped_writer" and (not impl or not rev or impl == rev):
@@ -265,16 +356,39 @@ class OrchestratorPolicyGate:
             rec = self._append_audit("deny", {"packet_id": packet_id, "reason": reason})
             return ("deny", reason, None, rec)
 
-        # 6. Public-vs-private confidentiality firewall
+        # 7. T2 actions require an explicit cross-tool review receipt at a pinned SHA
+        if tier == AutonomyTier.T2.value:
+            ok_t2, t2_reason = self._validate_t2_review_receipt(packet)
+            if not ok_t2:
+                card = HumanDecisionCard(
+                    card_id=f"t2-{packet_id}",
+                    tier="T2",
+                    action=action,
+                    designated_owner="dimaggi-cto",
+                    reason=f"Tier T2 action '{action}' blocked ({t2_reason}).",
+                    proposed_command_or_scope=f"{repo} @ {branch}",
+                    reversible_alternative=f"Run independent cross-tool review via {rev or 'peer harness'} at pinned SHA first.",
+                )
+                rec = self._append_audit("escalate_t2", {"packet_id": packet_id, "reason": t2_reason})
+                return ("escalate_t2", t2_reason, card, rec)
+
+        # 8. Public-vs-private confidentiality firewall across ALL packet text fields
         if target_visibility == "public":
-            brief_text = f"{packet.get('task', '')}\n{packet.get('branch', '')}"
+            owned_text = " ".join(str(p) for p in packet.get("owned_paths", ()))
+            brief_text = "\n".join([
+                str(packet.get("task", "")),
+                str(packet.get("branch", "")),
+                owned_text,
+                str(packet.get("done_criteria", "")),
+                str(packet.get("rollback_plan", "")),
+            ])
             hits = self.check_public_hygiene(brief_text, extra_private_names=private_repo_names)
             if hits > 0:
                 reason = f"confidentiality_firewall_blocked:public_target_private_hits={hits}"
                 rec = self._append_audit("deny", {"packet_id": packet_id, "reason": reason, "hits": hits})
                 return ("deny", reason, None, rec)
 
-        # 7. One-writer-per-scope conflict check
+        # 9. One-writer-per-scope conflict check
         if packet.get("mode") == "scoped_writer":
             conflict = self.scope_ledger.check_conflict(
                 repository=repo,

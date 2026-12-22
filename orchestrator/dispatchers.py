@@ -1,9 +1,13 @@
-"""Multi-harness pluggable executors with SRE bounded retries, circuit breaker & replay queue.
+"""Multi-harness pluggable executors with SRE bounded retries, circuit breaker, health probes & replay queue.
 
-If a harness fails due to a transport or local OAuth bridge reset (such as a loopback TCP
-connection reset), the circuit breaker trips for that harness, emits a structured AccessAlert
-without touching credentials or auth settings, queues the packet for deterministic replay,
-and continues independent authorized packets on healthy harnesses.
+Fixes applied in v2 (Q1, Q2, Q3):
+- Q1: Real `agy` CLI invocation (`agy -p --output-format json --mode <plan|accept-edits> --sandbox
+  --print-timeout <Ns>`) instead of non-existent `agy run --stdin`.
+- Q2: Mode-enforced sandboxing on every harness (`read_only` -> `claude --permission-mode plan
+  --tools Read,Glob,Grep`, `codex exec --sandbox read-only -`, `agy -p --mode plan --sandbox`).
+- Q3: Access/auth/model-catalog error scanning on BOTH `stdout` and `stderr`, even when a CLI
+  exits 0 with an auth failure banner, plus explicit `HarnessHealthProbe` separating binary
+  existence from live auth/model readiness.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
-from orchestrator.policy_gate import OrchestratorPolicyGate
+from orchestrator.policy_gate import OrchestratorPolicyGate, _atomic_write_json
 from orchestrator.registry import HarnessDescriptor, PortfolioRegistry
 from orchestrator.router import OrchestrationPlan, WorkPacket
 
@@ -43,6 +47,30 @@ class AccessAlert:
             "healthy_harnesses": list(self.healthy_harnesses),
             "owner_action_needed": self.owner_action_needed,
             "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True)
+class HarnessHealthReport:
+    """Observed readiness for one execution harness (distinguishes binary vs auth vs model catalog)."""
+
+    harness_id: str
+    binary_present: bool
+    resolved_binary: Optional[str]
+    status: str  # healthy | binary_missing | auth_expired | model_catalog_error | unreachable | unknown
+    detail: str
+    evidence_class: str  # EMULATED-MEASURED | SIMULATED
+    checked_at_utc: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "harness_id": self.harness_id,
+            "binary_present": self.binary_present,
+            "resolved_binary": self.resolved_binary,
+            "status": self.status,
+            "detail": self.detail,
+            "evidence_class": self.evidence_class,
+            "checked_at_utc": self.checked_at_utc,
         }
 
 
@@ -99,11 +127,44 @@ class DryRunDispatcher:
         return (0, summary, "")
 
 
-class SubprocessHarnessDispatcher:
-    """Bounded subprocess executor for installed CLIs (`claude`, `codex`, `agy`, or future CLIs).
+def _is_access_or_bridge_error(stdout: str, stderr: str) -> Optional[str]:
+    """Return classification tag if stdout or stderr indicates an auth, bridge, or model-catalog error."""
+    combined = f"{stdout}\n{stderr}".lower()
+    auth_markers = (
+        "failed to authenticate",
+        "reached its time limit",
+        "claude auth login",
+        "not logged in",
+        "oauth token",
+        "authentication",
+        "unauthorized",
+        "session expired",
+        "login required",
+    )
+    if any(m in combined for m in auth_markers):
+        return "auth_expired"
+    model_markers = (
+        "model_not_in_accessible_catalog",
+        "model_not_found",
+        "not supported when using codex",
+    )
+    if any(m in combined for m in model_markers):
+        return "model_catalog_error"
+    bridge_markers = (
+        "connection reset by peer",
+        "host bridge error",
+        "unavailable:",
+    )
+    if any(m in combined for m in bridge_markers):
+        return "bridge_unreachable"
+    return None
 
-    Passes task prompts over stdin (never shell interpolation) with strict wall-clock timeout
-    and output byte cap. Never passes permission-bypass flags.
+
+class SubprocessHarnessDispatcher:
+    """Bounded subprocess executor for installed CLIs (`agy`, `claude`, `codex`, or future CLIs).
+
+    Passes task prompts over stdin (never shell interpolation) with strict mode-aligned sandboxing,
+    wall-clock timeout, and output byte cap. Never passes permission-bypass flags.
     """
 
     def __init__(self, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> None:
@@ -111,12 +172,56 @@ class SubprocessHarnessDispatcher:
 
     def build_command(self, packet: WorkPacket, harness: HarnessDescriptor) -> List[str]:
         exe = harness.resolved_binary or harness.cli_binary
+        is_ro = packet.mode == "read_only"
+
+        if harness.command_template:
+            return [exe] + [
+                tok.replace("{mode}", "read-only" if is_ro else "workspace-write")
+                .replace("{role}", packet.role)
+                .replace("{timeout}", str(packet.timebox_seconds))
+                for tok in harness.command_template
+            ]
+
+        if harness.id == "antigravity-neon":
+            cmd = [
+                exe,
+                "-p",
+                "--output-format",
+                "json",
+                "--mode",
+                "plan" if is_ro else "accept-edits",
+                "--sandbox",
+                "--print-timeout",
+                f"{int(packet.timebox_seconds)}s",
+            ]
+            if harness.model:
+                cmd.extend(["--model", harness.model])
+            return cmd
+
         if harness.id == "claude-code":
-            return [exe, "-p", "--output-format", "json"]
+            cmd = [exe, "-p", "--output-format", "json", "--no-session-persistence"]
+            if is_ro:
+                cmd.extend(["--permission-mode", "plan", "--tools", "Read,Glob,Grep"])
+            elif packet.role:
+                cmd.extend(["--agent", packet.role])
+            if harness.model:
+                cmd.extend(["--model", harness.model])
+            return cmd
+
         if harness.id == "codex-astra":
-            return [exe, "exec", "-"]
-        # Generic future CLI adapter (including agy)
-        return [exe, "run", "--stdin"]
+            cmd = [
+                exe,
+                "exec",
+                "--sandbox",
+                "read-only" if is_ro else "workspace-write",
+            ]
+            if harness.model:
+                cmd.extend(["-m", harness.model])
+            cmd.append("-")
+            return cmd
+
+        # Generic future CLI adapter (stdin-based safe default)
+        return [exe, "--mode", "read-only" if is_ro else "scoped-write", "-"]
 
     def invoke(self, packet: WorkPacket, harness: HarnessDescriptor, working_dir: Optional[pathlib.Path]) -> tuple[int, str, str]:
         if not harness.available and not harness.resolved_binary:
@@ -124,6 +229,7 @@ class SubprocessHarnessDispatcher:
         cmd = self.build_command(packet, harness)
         prompt = (
             f"Role: {packet.role}\n"
+            f"Mode: {packet.mode}\n"
             f"Repository: {packet.repository} ({packet.visibility})\n"
             f"Branch: {packet.branch}\n"
             f"Owned paths: {json.dumps(list(packet.owned_paths))}\n"
@@ -150,18 +256,111 @@ class SubprocessHarnessDispatcher:
             return (126, "", f"unavailable: host transport error: {exc}")
 
 
-def _is_access_or_bridge_error(stderr: str) -> bool:
-    low = stderr.lower()
-    markers = (
-        "connection reset by peer",
-        "oauth token",
-        "host bridge error",
-        "not logged in",
-        "authentication",
-        "unauthorized",
-        "unavailable:",
-    )
-    return any(m in low for m in markers)
+class HarnessHealthProbe:
+    """Read-only diagnostic probe distinguishing binary presence from live CLI auth/model readiness."""
+
+    def __init__(self, runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> None:
+        self._runner = runner
+
+    def probe_all(self, registry: PortfolioRegistry, live: bool = False, timeout_seconds: int = 15) -> List[HarnessHealthReport]:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        reports: List[HarnessHealthReport] = []
+        for h in sorted(registry.harnesses.values(), key=lambda x: x.id):
+            if not h.available or not h.resolved_binary:
+                reports.append(
+                    HarnessHealthReport(
+                        harness_id=h.id,
+                        binary_present=False,
+                        resolved_binary=h.resolved_binary,
+                        status="binary_missing",
+                        detail=f"Binary {h.cli_binary!r} not found in PATH",
+                        evidence_class="EMULATED-MEASURED",
+                        checked_at_utc=now_iso,
+                    )
+                )
+                continue
+            if not live:
+                reports.append(
+                    HarnessHealthReport(
+                        harness_id=h.id,
+                        binary_present=True,
+                        resolved_binary=h.resolved_binary,
+                        status="unknown",
+                        detail="Binary present; live auth/model probe not requested (--live to verify)",
+                        evidence_class="EMULATED-MEASURED",
+                        checked_at_utc=now_iso,
+                    )
+                )
+                continue
+
+            # Lightweight non-mutating live probe
+            if h.id == "antigravity-neon":
+                cmd = [h.resolved_binary, "models"]
+            elif h.id == "claude-code":
+                cmd = [h.resolved_binary, "-p", "--permission-mode", "plan", "--tools", "Read", "--no-session-persistence", "Reply OK"]
+            elif h.id == "codex-astra":
+                cmd = [h.resolved_binary, "exec", "--sandbox", "read-only", "--skip-git-repo-check"]
+                if h.model:
+                    cmd.extend(["-m", h.model])
+                cmd.append("Reply OK")
+            else:
+                cmd = [h.resolved_binary, "--version"]
+
+            try:
+                proc = self._runner(cmd, text=True, capture_output=True, timeout=timeout_seconds, check=False)
+                out = (proc.stdout or "")[-4000:]
+                err = (proc.stderr or "")[-4000:]
+                err_kind = _is_access_or_bridge_error(out, err)
+                if err_kind is not None:
+                    tail_detail = (err or out).strip()[-240:]
+                    reports.append(
+                        HarnessHealthReport(
+                            harness_id=h.id,
+                            binary_present=True,
+                            resolved_binary=h.resolved_binary,
+                            status=err_kind,
+                            detail=tail_detail,
+                            evidence_class="EMULATED-MEASURED",
+                            checked_at_utc=now_iso,
+                        )
+                    )
+                elif proc.returncode == 0:
+                    reports.append(
+                        HarnessHealthReport(
+                            harness_id=h.id,
+                            binary_present=True,
+                            resolved_binary=h.resolved_binary,
+                            status="healthy",
+                            detail="Live read-only probe succeeded",
+                            evidence_class="EMULATED-MEASURED",
+                            checked_at_utc=now_iso,
+                        )
+                    )
+                else:
+                    reports.append(
+                        HarnessHealthReport(
+                            harness_id=h.id,
+                            binary_present=True,
+                            resolved_binary=h.resolved_binary,
+                            status="unreachable",
+                            detail=f"rc={proc.returncode}: {(err or out).strip()[:200]}",
+                            evidence_class="EMULATED-MEASURED",
+                            checked_at_utc=now_iso,
+                        )
+                    )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                reports.append(
+                    HarnessHealthReport(
+                        harness_id=h.id,
+                        binary_present=True,
+                        resolved_binary=h.resolved_binary,
+                        status="unreachable",
+                        detail=str(exc)[:200],
+                        evidence_class="EMULATED-MEASURED",
+                        checked_at_utc=now_iso,
+                    )
+                )
+        return reports
 
 
 class OrchestratorExecutor:
@@ -185,8 +384,7 @@ class OrchestratorExecutor:
 
     def _save_replay_queue(self) -> None:
         if self._replay_queue_path:
-            self._replay_queue_path.parent.mkdir(parents=True, exist_ok=True)
-            self._replay_queue_path.write_text(json.dumps(self.replay_queue, indent=2), encoding="utf-8")
+            _atomic_write_json(self._replay_queue_path, self.replay_queue)
 
     def execute_plan(self, plan: OrchestrationPlan, execute: bool = False) -> Dict[str, Any]:
         """Run all `allow` packets in `plan`. Default `execute=False` performs deterministic dry-run."""
@@ -214,7 +412,6 @@ class OrchestratorExecutor:
                 )
                 continue
 
-            # Circuit-breaker check: skip already-tripped harness and park in replay queue
             harness = self.registry.harnesses[packet.implementer_harness]
             if execute and harness.id in self.tripped_harnesses:
                 healthy = tuple(h for h in self.registry.harnesses if h not in self.tripped_harnesses)
@@ -222,9 +419,9 @@ class OrchestratorExecutor:
                     alert_id=f"alert-{packet.packet_id}",
                     harness_id=harness.id,
                     interface=harness.cli_binary,
-                    observed_error="circuit_breaker_open: prior transport or auth failure on this harness",
+                    observed_error="circuit_breaker_open: prior transport/auth/model failure on this harness",
                     healthy_harnesses=healthy,
-                    owner_action_needed=f"Re-authenticate or restart {harness.display_name} ({harness.cli_binary}); then run replay.",
+                    owner_action_needed=f"Re-authenticate or update {harness.display_name} ({harness.cli_binary}); then run replay.",
                     timestamp_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 )
                 alerts.append(alert)
@@ -247,7 +444,6 @@ class OrchestratorExecutor:
                 )
                 continue
 
-            # Acquire cooperative scope lock before write execution
             lock_acquired = False
             if execute and packet.mode == "scoped_writer":
                 ok_lock, conflict = self.policy_gate.scope_ledger.acquire(
@@ -289,38 +485,42 @@ class OrchestratorExecutor:
                 for attempt in range(1, max_tries + 1):
                     attempts = attempt
                     rc, out, err = active_adapter.invoke(packet, harness, work_dir)
-                    if rc == 0:
-                        break
-                    if _is_access_or_bridge_error(err):
+                    # Q3 fix: inspect BOTH stdout and stderr even if rc == 0!
+                    err_kind = _is_access_or_bridge_error(out, err) if execute else None
+                    if err_kind is not None:
                         self.tripped_harnesses.add(harness.id)
                         healthy = tuple(h for h in self.registry.harnesses if h not in self.tripped_harnesses)
+                        observed = (err or out).strip()[:240]
                         alert_obj = AccessAlert(
                             alert_id=f"alert-{packet.packet_id}",
                             harness_id=harness.id,
                             interface=harness.cli_binary,
-                            observed_error=err[:240],
+                            observed_error=f"{err_kind}: {observed}",
                             healthy_harnesses=healthy,
                             owner_action_needed=(
-                                f"Inspect {harness.display_name} ({harness.cli_binary}) auth/host bridge; "
-                                "do not alter security settings. Re-run queued packet once healthy."
+                                f"Inspect {harness.display_name} ({harness.cli_binary}) ({err_kind}); "
+                                "do not alter security settings automatically. Re-run queued packet once healthy."
                             ),
                             timestamp_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                         )
                         alerts.append(alert_obj)
                         self.replay_queue.append({"packet": packet.to_dict(), "alert": alert_obj.to_dict()})
                         self._save_replay_queue()
+                        rc = 75 if rc == 0 else rc
+                        break
+                    if rc == 0:
                         break
             finally:
                 if lock_acquired:
-                    self.policy_gate.scope_ledger.release(packet.packet_id)
+                    self.policy_gate.scope_ledger.release(packet.packet_id, owner_id=harness.id)
 
             dur = round(time.monotonic() - t0, 4)
-            if not execute and rc == 0:
+            if alert_obj is not None:
+                status = "blocked_access_alert"
+            elif not execute and rc == 0:
                 status = "dry_run_ready"
             elif rc == 0:
                 status = "completed_pending_review"
-            elif alert_obj is not None:
-                status = "blocked_access_alert"
             else:
                 status = "failed"
 
@@ -353,4 +553,57 @@ class OrchestratorExecutor:
             "access_alerts": [a.to_dict() for a in alerts],
             "replay_queue_depth": len(self.replay_queue),
             "audit_chain_valid": self.policy_gate.verify_audit_chain(),
+        }
+
+    def drain_replay_queue(self, execute: bool = False) -> Dict[str, Any]:
+        """Re-run queued packets once a tripped harness recovers (or dry-run preview)."""
+        if not self.replay_queue:
+            return {"schema_version": "orchestrator-replay/v1", "replayed": 0, "remaining": 0, "results": []}
+
+        pending = list(self.replay_queue)
+        self.replay_queue = []
+        self._save_replay_queue()
+        self.tripped_harnesses.clear()
+
+        replayed_results: List[Dict[str, Any]] = []
+        for entry in pending:
+            pdict = entry["packet"]
+            pkt = WorkPacket(
+                packet_id=pdict["packet_id"],
+                idempotency_key=f"replay-{pdict['idempotency_key']}",
+                repository=pdict["repository"],
+                visibility=pdict["visibility"],
+                autonomy_tier=pdict["autonomy_tier"],
+                action=pdict["action"],
+                mode=pdict["mode"],
+                role=pdict["role"],
+                implementer_harness=pdict["implementer_harness"],
+                reviewer_harness=pdict["reviewer_harness"],
+                branch=pdict["branch"],
+                owned_paths=tuple(pdict.get("owned_paths", ())),
+                task=pdict["task"],
+                rollback_plan=pdict.get("rollback_plan", ""),
+                done_criteria=pdict.get("done_criteria", ""),
+                timebox_seconds=int(pdict.get("timebox_seconds", 300)),
+                max_output_bytes=int(pdict.get("max_output_bytes", 1_048_576)),
+                max_retries=int(pdict.get("max_retries", 2)),
+            )
+            plan = OrchestrationPlan(
+                plan_id=f"replay-{pkt.packet_id}",
+                user_request=pkt.task,
+                autonomy_tier=pkt.autonomy_tier,
+                detected_action=pkt.action,
+                matched_repositories=(pkt.repository,),
+                selected_roles=(pkt.role,),
+                packets=(pkt,),
+                gate_decisions=({"packet_id": pkt.packet_id, "repository": pkt.repository, "decision": "allow", "reason": None},),
+                human_decision_cards=(),
+            )
+            run = self.execute_plan(plan, execute=execute)
+            replayed_results.append(run)
+        return {
+            "schema_version": "orchestrator-replay/v1",
+            "replayed": len(replayed_results),
+            "remaining": len(self.replay_queue),
+            "results": replayed_results,
         }

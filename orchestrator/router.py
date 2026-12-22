@@ -16,14 +16,18 @@ from orchestrator.policy_gate import AutonomyTier, HumanDecisionCard, Orchestrat
 from orchestrator.registry import AgentDescriptor, HarnessDescriptor, PortfolioRegistry, RepoDescriptor
 
 _T3_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    (r"\bmerge\b.{0,40}\b(pr|pull\s+request|to\s+main|into\s+main|main|master|it)\b", "merge"),
-    (r"\bpublish\b.{0,40}\b(pypi|ghcr|zenodo|arxiv|blog|post|paper|site|live)\b|\benable\s+github\s+pages\b", "publish"),
-    (r"\b(release\s+tag|push\s+tag|cut\s+release|deploy\s+to\s+prod)\b", "release"),
+    (r"\bmerge\b.{0,40}\b(pr|pull\s+request|to\s+main|into\s+main|main|master|branch|it)\b", "merge"),
+    (r"\bpublish\b.{0,40}\b(pypi|ghcr|zenodo|arxiv|blog|post|paper|site|live|package|pages)\b|\benable\s+github\s+pages\b", "publish"),
+    (r"\b(release\s+(tag|v\d)|push\s+tag|cut\s+(a\s+)?release|deploy\s+to\s+prod(uction)?)\b", "release"),
     (r"\b(create\s+(a\s+)?new\s+repo|new\s+repository)\b", "new_repository"),
+    (r"\b(delete\s+(the\s+)?repo(sitory)?|remove\s+(the\s+)?repo(sitory)?)\b", "delete_repository"),
     (r"\b(change\s+licen[cs]e|re-?licen[cs]e)\b", "licence_change"),
-    (r"\b(push\s+(directly\s+)?to\s+main|force[- ]push\s+main)\b", "push_main"),
-    (r"\b(approve\s+spend|buy\s+cloud|provision\s+paid\s+gpu)\b", "spend"),
-    (r"\b(rotate\s+credentials|modify\s+tool\s+guard\s+policy|bypass\s+tool\s+guard)\b", "security_policy"),
+    (r"\b(change\s+.{0,25}visibility|make\s+.{0,35}\b(public|private)\b|toggle\s+.{0,25}\b(public|private)\b)\b", "visibility_change"),
+    (r"\b((git\s+)?push\s+(origin\s+|directly\s+to\s+|to\s+)?main|force[- ]push\s+.{0,20}main)\b", "push_main"),
+    (r"\b(approve\s+spend|buy\s+cloud|provision\s+paid\s+gpu|spend\s+\$?\d)\b", "spend"),
+    (r"\b(rotate\s+credentials|modify\s+tool\s+guard\s+policy|bypass\s+tool\s+guard|modify\s+security\s+policy|edit\s+auth\s+settings)\b", "security_policy"),
+    (r"\b(self[- ]accept|accept\s+(and\s+close\s+)?(pr|my\s+own|this\s+work)|approve\s+(my\s+)?own\s+pr|edit\s+acceptance\s+metadata)\b", "acceptance_metadata"),
+    (r"\bapprove\s+.{0,30}permission\s+prompt\b", "permission_prompt_approval"),
 )
 
 _T2_PATTERNS = re.compile(
@@ -35,6 +39,15 @@ _WRITE_PATTERNS = re.compile(
     r"\b(build|implement|fix|patch|refactor|add|create|write|update|harden|deliver|execute|rebase)\b",
     re.IGNORECASE,
 )
+
+
+def _keyword_matches(keyword: str, text_lower: str) -> bool:
+    """Word-boundary match for short alphanumeric keywords to prevent substring false positives."""
+    if not keyword:
+        return False
+    if len(keyword) <= 5 and re.fullmatch(r"[a-z0-9]+", keyword):
+        return re.search(rf"\b{re.escape(keyword)}\b", text_lower) is not None
+    return keyword in text_lower
 
 
 @dataclass(frozen=True)
@@ -60,6 +73,7 @@ class WorkPacket:
     max_output_bytes: int = 1_048_576
     max_retries: int = 2
     evidence_class: str = "SIMULATED"
+    cross_review_receipt: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -83,6 +97,7 @@ class WorkPacket:
             "max_output_bytes": self.max_output_bytes,
             "max_retries": self.max_retries,
             "evidence_class": self.evidence_class,
+            "cross_review_receipt": dict(self.cross_review_receipt) if self.cross_review_receipt else None,
         }
 
 
@@ -152,7 +167,6 @@ class OrchestratorRouter:
         low = request.lower()
         scored: List[Tuple[int, str, RepoDescriptor]] = []
         for repo in self.registry.repositories.values():
-            # Respect explicit_only guardrail for non-core repos
             explicit_hit = repo.name.lower() in low or repo.name.replace("-", " ").lower() in low
             if repo.explicit_only and not explicit_hit:
                 continue
@@ -160,13 +174,7 @@ class OrchestratorRouter:
             if explicit_hit:
                 score += 10
             for kw in repo.keywords:
-                if not kw:
-                    continue
-                if len(kw) <= 5 and re.fullmatch(r"[a-z0-9]+", kw):
-                    matched = re.search(rf"\b{re.escape(kw)}\b", low) is not None
-                else:
-                    matched = kw in low
-                if matched:
+                if _keyword_matches(kw, low):
                     score += 3 if len(kw) >= 6 else 1
             if score > 0:
                 if repo.core_infra:
@@ -175,7 +183,6 @@ class OrchestratorRouter:
         scored.sort(key=lambda item: (-item[0], item[1]))
         if scored:
             return [r for _, _, r in scored[:max_repos]]
-        # Default fallback: core integration hub
         if "coherent-cluster-stack" in self.registry.repositories:
             return [self.registry.repositories["coherent-cluster-stack"]]
         return sorted(self.registry.repositories.values(), key=lambda r: r.name)[:1]
@@ -187,11 +194,14 @@ class OrchestratorRouter:
         for agent in self.registry.agents.values():
             if agent.name == "dimaggi-orchestrator":
                 continue
+            # Never pick coordinator as product-source writer (separation of duties)
+            if mode == "scoped_writer" and agent.name == "dimaggi-coordinator":
+                continue
             score = 0
             if agent.name.lower() in low:
                 score += 12
             for kw in agent.keywords:
-                if kw and kw in low:
+                if _keyword_matches(kw, low):
                     score += 3 if len(kw) >= 6 else 2
             if agent.name in repo.default_roles:
                 score += 1
@@ -226,7 +236,6 @@ class OrchestratorRouter:
         healthy = [h for h in all_harnesses if h.id not in unhealthy]
         pool = healthy if healthy else all_harnesses
 
-        # Prefer available + preferred harness first
         pool.sort(key=lambda h: (0 if h.id == pref_id else 1, 0 if h.available else 1, h.id))
         implementer = pool[0]
 
@@ -244,6 +253,7 @@ class OrchestratorRouter:
         owned_paths_by_repo: Optional[Dict[str, Sequence[str]]] = None,
         unhealthy_harnesses: Sequence[str] = (),
         preferred_implementer: Optional[str] = None,
+        cross_review_receipts: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> OrchestrationPlan:
         """Build and policy-validate a deterministic OrchestrationPlan for `user_request`."""
         tier, action, mode = self.classify_tier_and_action(user_request)
@@ -274,6 +284,7 @@ class OrchestratorRouter:
 
             packet_id = f"pkt-{plan_seed}-{idx}"
             idem_key = hashlib.sha256(f"{repo.name}:{branch}:{action}:{user_request}".encode("utf-8")).hexdigest()[:16]
+            receipt = (cross_review_receipts or {}).get(repo.name)
             pkt = WorkPacket(
                 packet_id=packet_id,
                 idempotency_key=idem_key,
@@ -290,6 +301,7 @@ class OrchestratorRouter:
                 task=user_request,
                 rollback_plan=f"Close draft PR and revert branch {branch} (main untouched).",
                 done_criteria="Fresh-clone tests pass, 0 hygiene hits, draft PR pushed for cross-review.",
+                cross_review_receipt=receipt,
             )
 
             decision, reason, card, audit_rec = self.policy_gate.validate_packet(
